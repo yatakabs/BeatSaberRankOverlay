@@ -1,4 +1,5 @@
 using System.Text;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Options;
 using RankOverlay;
 using RankOverlay.Configurations;
@@ -20,6 +21,9 @@ builder.Services
     });
 
 builder.Services.AddRazorPages();
+
+// Add memory cache services for profile caching
+builder.Services.AddMemoryCache();
 
 builder.Services
     .AddHttpClient()
@@ -64,7 +68,23 @@ builder.Services.AddSingleton(sp =>
 builder.Services.AddScoped<IPlayerScoreSnapshotRepositoryFactory, BlobStorageScoreSnapshotRepositoryFactory>();
 builder.Services.AddScoped<IPlatformPlayerOperations, ScoreSaberPlatformPlayerOperations>();
 builder.Services.AddScoped<IConfigurationStorage, BlobConfigurationStorage>();
-builder.Services.AddScoped<IPlayerRepository, BlobPlayerRepository>();
+
+// Configure profile cache options from appsettings
+builder.Services.Configure<ProfileCacheOptions>(
+    builder.Configuration.GetSection(ProfileCacheOptions.SectionName));
+
+// Register the concrete BlobPlayerRepository
+builder.Services.AddScoped<BlobPlayerRepository>();
+
+// Register the caching decorator as IPlayerRepository
+builder.Services.AddScoped<IPlayerRepository>(sp =>
+{
+    var inner = sp.GetRequiredService<BlobPlayerRepository>();
+    var cache = sp.GetRequiredService<IMemoryCache>();
+    var options = sp.GetRequiredService<IOptions<ProfileCacheOptions>>();
+    var logger = sp.GetService<ILogger<CachingPlayerRepository>>();
+    return new CachingPlayerRepository(inner, cache, options, logger);
+});
 
 builder.Services.AddScoped<IScoreSaberApiClient, ScoreSaberApiClient>();
 
