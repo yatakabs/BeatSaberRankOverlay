@@ -5,6 +5,9 @@ namespace RankOverlay.Web.BlazorWasm.Server.BlobStorage;
 
 public class BlobPlayerRepository : IPlayerRepository
 {
+    private const string IndexFolderPath = "_index";
+    private const string PlatformIndexFileName = "platform-player-index.json";
+
     private IBlobStorage BlobStorage { get; }
     private BlobStorageOptions BlobStorageOptions { get; }
 
@@ -29,6 +32,56 @@ public class BlobPlayerRepository : IPlayerRepository
             this.GetBaseFolderPath(),
             playerId,
             "profile.json");
+    }
+
+    private string GetIndexFilePath()
+        => Path.Combine(this.GetBaseFolderPath(), IndexFolderPath, PlatformIndexFileName);
+
+    #endregion
+
+    #region Index management
+
+    private async Task<PlayerPlatformIndex> LoadIndexAsync(CancellationToken cancellationToken)
+    {
+        var indexPath = this.GetIndexFilePath();
+        var index = await this.BlobStorage
+            .ReadJsonAsync<PlayerPlatformIndex>(
+                fullPath: indexPath,
+                ignoreInvalidJson: true,
+                options: this.BlobStorageOptions.JsonSerializerOptions,
+                encoding: this.BlobStorageOptions.TextEncoding,
+                cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        return index ?? new PlayerPlatformIndex();
+    }
+
+    private async Task SaveIndexAsync(PlayerPlatformIndex index, CancellationToken cancellationToken)
+    {
+        var indexPath = this.GetIndexFilePath();
+        await this.BlobStorage
+            .WriteJsonAsync(
+                fullPath: indexPath,
+                instance: index,
+                options: this.BlobStorageOptions.JsonSerializerOptions,
+                encoding: this.BlobStorageOptions.TextEncoding,
+                cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    private async Task UpdateIndexForProfileAsync(PlayerProfile profile, CancellationToken cancellationToken)
+    {
+        var index = await this.LoadIndexAsync(cancellationToken).ConfigureAwait(false);
+
+        foreach (var (platformId, platformProfile) in profile.PlatformProfiles)
+        {
+            if (!string.IsNullOrEmpty(platformProfile.PlatformPlayerId))
+            {
+                index.AddOrUpdate(platformId.ToString(), platformProfile.PlatformPlayerId, profile.Id.ToString());
+            }
+        }
+
+        await this.SaveIndexAsync(index, cancellationToken).ConfigureAwait(false);
     }
 
     #endregion
@@ -57,6 +110,9 @@ public class BlobPlayerRepository : IPlayerRepository
                 encoding: this.BlobStorageOptions.TextEncoding,
                 cancellationToken: cancellationToken)
             .ConfigureAwait(false);
+
+        // Update index for O(1) lookup by platform ID
+        await this.UpdateIndexForProfileAsync(playerProfile, cancellationToken).ConfigureAwait(false);
 
         return playerProfile;
     }
@@ -89,30 +145,85 @@ public class BlobPlayerRepository : IPlayerRepository
         Func<RankPlatformId, string, CancellationToken, ValueTask<PlayerProfile?>> defaultValueProvider,
         CancellationToken cancellationToken = default)
     {
-        var profile = await this.BlobStorage
+        // Step 1: Try O(1) index lookup
+        var index = await this.LoadIndexAsync(cancellationToken).ConfigureAwait(false);
+        var playerId = index.TryGetPlayerId(platformId.ToString(), rankPlatformPlayerId);
+
+        if (playerId is not null)
+        {
+            var profile = await this.GetPlayerProfileOrDefaultAsync(
+                new PlayerId(playerId),
+                static (_, _) => ValueTask.FromResult<PlayerProfile?>(null),
+                cancellationToken).ConfigureAwait(false);
+
+            // Verify the profile still has this platform ID (consistency check)
+            if (profile?.PlatformProfiles.GetValueOrDefault(platformId)?.PlatformPlayerId == rankPlatformPlayerId)
+            {
+                return profile;
+            }
+
+            // Index was stale, continue to legacy scan
+        }
+
+        // Step 2: Fallback to legacy scan (only reads profile.json files, not snapshots)
+        var scannedProfile = await this
+            .LegacyScanForPlayerProfileAsync(platformId, rankPlatformPlayerId, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (scannedProfile is not null)
+        {
+            return scannedProfile;
+        }
+
+        return await defaultValueProvider
+            .Invoke(platformId, rankPlatformPlayerId, cancellationToken)
+            .ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Legacy scan that only reads profile.json files (not snapshots).
+    /// Used as fallback when index lookup fails.
+    /// </summary>
+    private async Task<PlayerProfile?> LegacyScanForPlayerProfileAsync(
+        RankPlatformId platformId,
+        string rankPlatformPlayerId,
+        CancellationToken cancellationToken)
+    {
+        // List only top-level directories (player folders), excluding _index folder
+        var playerFolders = await this.BlobStorage
             .ListFilesAsync(
                 new ListOptions
                 {
                     FolderPath = this.GetBaseFolderPath(),
-                    Recurse = true,
+                    Recurse = false,  // FIXED: No longer recurses into snapshots
                 },
                 cancellationToken)
             .ToAsyncEnumerable()
             .SelectMany(x => x.ToAsyncEnumerable())
-            .SelectAwaitWithCancellation(async (blob, ct) =>
-                await this.BlobStorage
-                    .ReadJsonAsync<PlayerProfile>(
-                        fullPath: blob.FullPath,
-                        ignoreInvalidJson: true,
-                        options: this.BlobStorageOptions.JsonSerializerOptions,
-                        encoding: this.BlobStorageOptions.TextEncoding,
-                        cancellationToken: ct))
-            .FirstOrDefaultAsync(x => x.PlatformProfiles.GetValueOrDefault(platformId)?.PlatformPlayerId == rankPlatformPlayerId)
+            .Where(blob => blob.IsFolder && !blob.Name.StartsWith("_"))
+            .ToListAsync(cancellationToken)
             .ConfigureAwait(false);
 
-        return profile
-            ?? await defaultValueProvider
-                .Invoke(platformId, rankPlatformPlayerId, cancellationToken)
+        foreach (var folder in playerFolders)
+        {
+            var profilePath = Path.Combine(folder.FullPath, "profile.json");
+            var profile = await this.BlobStorage
+                .ReadJsonAsync<PlayerProfile>(
+                    fullPath: profilePath,
+                    ignoreInvalidJson: true,
+                    options: this.BlobStorageOptions.JsonSerializerOptions,
+                    encoding: this.BlobStorageOptions.TextEncoding,
+                    cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
+
+            if (profile?.PlatformProfiles.GetValueOrDefault(platformId)?.PlatformPlayerId == rankPlatformPlayerId)
+            {
+                // Found it - update index for next time
+                await this.UpdateIndexForProfileAsync(profile, cancellationToken).ConfigureAwait(false);
+                return profile;
+            }
+        }
+
+        return null;
     }
 }
