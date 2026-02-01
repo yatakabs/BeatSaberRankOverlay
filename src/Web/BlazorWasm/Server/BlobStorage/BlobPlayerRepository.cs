@@ -69,6 +69,26 @@ public class BlobPlayerRepository : IPlayerRepository
             .ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// Updates the platform-to-player index with entries from the given profile.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// This method uses a read-modify-write pattern without explicit locking.
+    /// This design decision is acceptable for the following reasons:
+    /// </para>
+    /// <list type="bullet">
+    /// <item><description>Single-server deployment model - no distributed concurrency</description></item>
+    /// <item><description>Profile updates are infrequent (user-initiated)</description></item>
+    /// <item><description>Self-healing via fallback scan if index becomes stale</description></item>
+    /// <item><description>Index is optimization layer; profile.json is source of truth</description></item>
+    /// </list>
+    /// <para>
+    /// If concurrent access increases, consider adding <see cref="SemaphoreSlim"/> for serialization.
+    /// </para>
+    /// </remarks>
+    /// <param name="profile">The player profile to index.</param>
+    /// <param name="cancellationToken">Cancellation token.</param>
     private async Task UpdateIndexForProfileAsync(PlayerProfile profile, CancellationToken cancellationToken)
     {
         var index = await this.LoadIndexAsync(cancellationToken).ConfigureAwait(false);
