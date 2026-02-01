@@ -22,8 +22,17 @@ builder.Services
 
 builder.Services.AddRazorPages();
 
-// Add memory cache services for profile caching
-builder.Services.AddMemoryCache();
+// Read ProfileCacheOptions early to configure MemoryCache with size limit
+var cacheConfig = builder.Configuration.GetSection(ProfileCacheOptions.SectionName);
+var maxCacheEntries = cacheConfig.GetValue<int?>("MaxEntries") ?? 1000;
+
+// Add memory cache services for profile caching with size limit
+builder.Services.AddMemoryCache(options =>
+{
+    // Size limit enables LRU eviction when cache is full
+    // Each cached entry uses SetSize(1) for counting
+    options.SizeLimit = maxCacheEntries;
+});
 
 builder.Services
     .AddHttpClient()
